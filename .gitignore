@@ -1,0 +1,25 @@
+# 编译产物
+*.o
+*.out
+camera_app
+main
+build/
+
+# 本地的临时图片和录像，只放行 docs/images/ 里的展示图
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.nv12
+*.raw
+*.yuv
+*.h264
+*.h265
+*.mp4
+!docs/images/*.jpg
+!docs/images/*.png
+
+# 编辑器和系统临时文件
+.vscode/
+*.swp
+.DS_Store
