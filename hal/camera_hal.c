@@ -98,6 +98,9 @@ int camera_hal_init(camera_hal_t *cam, const camera_config_t *cfg) {
         perror("calloc camera buffers failed");
         goto err;
     }
+    for (unsigned int i = 0; i < req.count; i++) {
+        cam->buffers[i].dmabuf_fd = -1;
+    }
 
     for (unsigned int i = 0; i < req.count; i++) {
         struct v4l2_buffer buf;
@@ -123,6 +126,19 @@ int camera_hal_init(camera_hal_t *cam, const camera_config_t *cfg) {
         if (cam->buffers[i].start == MAP_FAILED) {
             perror("mmap failed");
             goto err;
+        }
+
+        struct v4l2_exportbuffer exp;
+        memset(&exp, 0, sizeof(exp));
+        exp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        exp.index = i;
+        exp.plane = 0;
+        exp.flags = O_CLOEXEC | O_RDWR;
+        if (xioctl(cam->fd, VIDIOC_EXPBUF, &exp) == 0) {
+            cam->buffers[i].dmabuf_fd = exp.fd;
+        } else {
+            fprintf(stderr, "[WARN] VIDIOC_EXPBUF buf[%u] failed: %s\n", i, strerror(errno));
+            cam->buffers[i].dmabuf_fd = -1;
         }
 
         if (xioctl(cam->fd, VIDIOC_QBUF, &buf) < 0) {
@@ -186,6 +202,7 @@ int camera_hal_dqbuf(camera_hal_t *cam, camera_frame_t *frame, int timeout_ms) {
     frame->index = buf.index;
     frame->data = cam->buffers[buf.index].start;
     frame->length = cam->buffers[buf.index].length;
+    frame->dmabuf_fd = cam->buffers[buf.index].dmabuf_fd;
     frame->bytesused = buf.m.planes[0].bytesused > 0
                            ? buf.m.planes[0].bytesused
                            : buf.m.planes[0].length;
@@ -235,6 +252,10 @@ void camera_hal_close(camera_hal_t *cam) {
         for (unsigned int i = 0; i < cam->buf_count; i++) {
             if (cam->buffers[i].start && cam->buffers[i].start != MAP_FAILED) {
                 munmap(cam->buffers[i].start, cam->buffers[i].length);
+            }
+            if (cam->buffers[i].dmabuf_fd >= 0) {
+                close(cam->buffers[i].dmabuf_fd);
+                cam->buffers[i].dmabuf_fd = -1;
             }
         }
         free(cam->buffers);

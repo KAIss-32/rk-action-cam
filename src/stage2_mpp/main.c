@@ -74,6 +74,12 @@ int main(int argc, char *argv[]) {
         .codec = codec,
     };
 
+    int force_copy = (getenv("MPP_COPY") && atoi(getenv("MPP_COPY")) != 0);
+    int use_dmabuf = (!force_copy && cam.buf_count > 0 && cam.buffers && cam.buffers[0].dmabuf_fd >= 0);
+    enc_cfg.ver_stride = use_dmabuf ? cam.height : 0;
+    printf("[MPP] 输入模式: %s (ver_stride=%d)\n",
+           use_dmabuf ? "DMA-BUF zero-copy" : "CPU memcpy",
+           use_dmabuf ? cam.height : ((cam.height + 15) & ~15));
     mpp_encoder_t *enc = mpp_encoder_create(&enc_cfg);
     if (!enc) {
         fprintf(stderr, "mpp_encoder_create 失败\n");
@@ -127,15 +133,13 @@ int main(int argc, char *argv[]) {
 
         int is_eos = (i == total_frames - 1) ? 1 : 0;
         int64_t pts_us = (int64_t)i * (1000000LL / cam.fps);
-        int enc_rc = mpp_encoder_encode_nv12(enc,
-                                             (const uint8_t *)frame.data,
-                                             frame.bytesused,
-                                             frame.stride,
-                                             frame.height,
-                                             pts_us,
-                                             is_eos,
-                                             fp,
-                                             &total_bytes);
+        int enc_rc = (use_dmabuf && frame.dmabuf_fd >= 0)
+            ? mpp_encoder_encode_dmabuf(enc, frame.dmabuf_fd, frame.length,
+                                        frame.stride, frame.height,
+                                        pts_us, is_eos, fp, &total_bytes)
+            : mpp_encoder_encode_nv12(enc, (const uint8_t *)frame.data,
+                                      frame.bytesused, frame.stride, frame.height,
+                                      pts_us, is_eos, fp, &total_bytes);
         camera_hal_qbuf(&cam, &frame);
 
         if (enc_rc < 0) {

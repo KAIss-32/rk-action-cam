@@ -29,6 +29,13 @@ struct mpp_encoder {
     int bps;
     int gop;
     int eos_sent;
+
+    struct {
+        int fd;
+        size_t size;
+        MppBuffer buf;
+    } ext_bufs[16];
+    int ext_buf_count;
 };
 
 static int copy_nv12_to_mpp_buf(const mpp_encoder_t *enc,
@@ -145,7 +152,7 @@ mpp_encoder_t *mpp_encoder_create(const mpp_enc_config_t *cfg) {
     enc->width = cfg->width;
     enc->height = cfg->height;
     enc->hor_stride = MPP_ALIGN(cfg->width, 16);
-    enc->ver_stride = MPP_ALIGN(cfg->height, 16);
+    enc->ver_stride = (cfg->ver_stride > 0) ? cfg->ver_stride : MPP_ALIGN(cfg->height, 16);
     enc->fps = cfg->fps;
     enc->bps = cfg->bps;
     enc->gop = cfg->gop > 0 ? cfg->gop : cfg->fps;
@@ -241,6 +248,14 @@ mpp_encoder_t *mpp_encoder_create(const mpp_enc_config_t *cfg) {
         goto err;
     }
 
+    RK_S32 act_hs = 0, act_vs = 0;
+    if (enc->mpi->control(enc->ctx, MPP_ENC_GET_CFG, enc->cfg) == MPP_OK) {
+        mpp_enc_cfg_get_s32(enc->cfg, "prep:hor_stride", &act_hs);
+        mpp_enc_cfg_get_s32(enc->cfg, "prep:ver_stride", &act_vs);
+        fprintf(stderr, "[MPP] stride cfg: req=%dx%d actual=%dx%d\n",
+                enc->hor_stride, enc->ver_stride, act_hs, act_vs);
+    }
+
     MppEncHeaderMode header_mode = MPP_ENC_HEADER_MODE_EACH_IDR;
     ret = enc->mpi->control(enc->ctx, MPP_ENC_SET_HEADER_MODE, &header_mode);
     if (ret != MPP_OK) {
@@ -287,23 +302,39 @@ int mpp_encoder_write_header(mpp_encoder_t *enc, FILE *fp, size_t *out_bytes) {
     return 0;
 }
 
-int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
-                            const uint8_t *src_data,
-                            size_t src_size,
-                            int src_stride,
-                            int src_height,
-                            int64_t pts_us,
-                            int is_eos,
-                            FILE *fp,
-                            size_t *out_bytes) {
-    if (!enc || !fp) {
-        return -1;
+static MppBuffer get_or_import_dmabuf(mpp_encoder_t *enc, int fd, size_t size) {
+    for (int i = 0; i < enc->ext_buf_count; i++) {
+        if (enc->ext_bufs[i].fd == fd && enc->ext_bufs[i].size == size) {
+            return enc->ext_bufs[i].buf;
+        }
+    }
+    if (enc->ext_buf_count >= 16) {
+        fprintf(stderr, "too many imported DMA-BUFs\n");
+        return NULL;
     }
 
-    if (copy_nv12_to_mpp_buf(enc, src_data, src_size, src_stride, src_height) < 0) {
-        return -1;
+    MppBufferInfo info;
+    memset(&info, 0, sizeof(info));
+    info.type = MPP_BUFFER_TYPE_EXT_DMA;
+    info.size = size;
+    info.fd = fd;
+
+    MppBuffer buf = NULL;
+    MPP_RET ret = mpp_buffer_import(&buf, &info);
+    if (ret != MPP_OK || !buf) {
+        fprintf(stderr, "mpp_buffer_import(fd=%d, size=%zu) failed: %d\n", fd, size, ret);
+        return NULL;
     }
 
+    enc->ext_bufs[enc->ext_buf_count].fd = fd;
+    enc->ext_bufs[enc->ext_buf_count].size = size;
+    enc->ext_bufs[enc->ext_buf_count].buf = buf;
+    enc->ext_buf_count++;
+    return buf;
+}
+
+static int submit_mpp_frame(mpp_encoder_t *enc, MppBuffer buf, int64_t pts_us,
+                            int is_eos, FILE *fp, size_t *out_bytes) {
     MppFrame frame = NULL;
     MPP_RET ret = mpp_frame_init(&frame);
     if (ret != MPP_OK) {
@@ -318,7 +349,7 @@ int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
     mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP);
     mpp_frame_set_eos(frame, is_eos ? 1 : 0);
     mpp_frame_set_pts(frame, pts_us);
-    mpp_frame_set_buffer(frame, enc->frm_buf);
+    mpp_frame_set_buffer(frame, buf);
 
     ret = enc->mpi->encode_put_frame(enc->ctx, frame);
     mpp_frame_deinit(&frame);
@@ -330,8 +361,50 @@ int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
     if (is_eos) {
         enc->eos_sent = 1;
     }
-
     return drain_packets(enc, is_eos ? 1 : 0, fp, out_bytes);
+}
+
+int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
+                            const uint8_t *src_data,
+                            size_t src_size,
+                            int src_stride,
+                            int src_height,
+                            int64_t pts_us,
+                            int is_eos,
+                            FILE *fp,
+                            size_t *out_bytes) {
+    if (!enc || !fp) {
+        return -1;
+    }
+    if (copy_nv12_to_mpp_buf(enc, src_data, src_size, src_stride, src_height) < 0) {
+        return -1;
+    }
+    return submit_mpp_frame(enc, enc->frm_buf, pts_us, is_eos, fp, out_bytes);
+}
+
+int mpp_encoder_encode_dmabuf(mpp_encoder_t *enc,
+                              int dmabuf_fd,
+                              size_t buf_size,
+                              int src_stride,
+                              int src_height,
+                              int64_t pts_us,
+                              int is_eos,
+                              FILE *fp,
+                              size_t *out_bytes) {
+    if (!enc || !fp || dmabuf_fd < 0) {
+        return -1;
+    }
+    size_t needed = (size_t)enc->hor_stride * (size_t)enc->ver_stride * 3 / 2;
+    if (src_stride != enc->hor_stride || src_height != enc->ver_stride || buf_size < needed) {
+        fprintf(stderr, "dmabuf layout mismatch: src=%dx%d size=%zu enc=%dx%d need=%zu\n",
+                src_stride, src_height, buf_size, enc->hor_stride, enc->ver_stride, needed);
+        return -1;
+    }
+    MppBuffer buf = get_or_import_dmabuf(enc, dmabuf_fd, buf_size);
+    if (!buf) {
+        return -1;
+    }
+    return submit_mpp_frame(enc, buf, pts_us, is_eos, fp, out_bytes);
 }
 
 int mpp_encoder_flush(mpp_encoder_t *enc, FILE *fp, size_t *out_bytes) {
@@ -384,6 +457,13 @@ void mpp_encoder_destroy(mpp_encoder_t *enc) {
         mpp_buffer_put(enc->pkt_buf);
         enc->pkt_buf = NULL;
     }
+    for (int i = 0; i < enc->ext_buf_count; i++) {
+        if (enc->ext_bufs[i].buf) {
+            mpp_buffer_put(enc->ext_bufs[i].buf);
+            enc->ext_bufs[i].buf = NULL;
+        }
+    }
+    enc->ext_buf_count = 0;
     if (enc->buf_grp) {
         mpp_buffer_group_put(enc->buf_grp);
         enc->buf_grp = NULL;

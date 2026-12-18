@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     void *start;
     size_t length;
+    int dmabuf_fd;
 } camera_buf_t;
 
 typedef struct {
@@ -32,6 +33,7 @@ typedef struct {
     void *data;
     size_t bytesused;
     size_t length;
+    int dmabuf_fd;
     unsigned int index;
     int width;
     int height;
