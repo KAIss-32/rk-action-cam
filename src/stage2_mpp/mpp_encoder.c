@@ -166,16 +166,7 @@ mpp_encoder_t *mpp_encoder_create(const mpp_enc_config_t *cfg) {
         goto err;
     }
 
-    size_t frm_buf_size = (size_t)MPP_ALIGN(enc->hor_stride, 64) *
-                          (size_t)MPP_ALIGN(enc->ver_stride, 64) * 3 / 2;
     size_t pkt_buf_size = (size_t)enc->width * (size_t)enc->height;
-
-    ret = mpp_buffer_get(enc->buf_grp, &enc->frm_buf, frm_buf_size);
-    if (ret != MPP_OK) {
-        fprintf(stderr, "mpp_buffer_get(frm_buf) failed: %d\n", ret);
-        goto err;
-    }
-    memset(mpp_buffer_get_ptr(enc->frm_buf), 0, mpp_buffer_get_size(enc->frm_buf));
 
     ret = mpp_buffer_get(enc->buf_grp, &enc->pkt_buf, pkt_buf_size);
     if (ret != MPP_OK) {
@@ -364,6 +355,21 @@ static int submit_mpp_frame(mpp_encoder_t *enc, MppBuffer buf, int64_t pts_us,
     return drain_packets(enc, is_eos ? 1 : 0, fp, out_bytes);
 }
 
+static int ensure_frm_buf(mpp_encoder_t *enc) {
+    if (enc->frm_buf) {
+        return 0;
+    }
+    size_t frm_buf_size = (size_t)MPP_ALIGN(enc->hor_stride, 64) *
+                          (size_t)MPP_ALIGN(enc->ver_stride, 64) * 3 / 2;
+    MPP_RET ret = mpp_buffer_get(enc->buf_grp, &enc->frm_buf, frm_buf_size);
+    if (ret != MPP_OK) {
+        fprintf(stderr, "mpp_buffer_get(frm_buf) failed: %d\n", ret);
+        return -1;
+    }
+    memset(mpp_buffer_get_ptr(enc->frm_buf), 0, mpp_buffer_get_size(enc->frm_buf));
+    return 0;
+}
+
 int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
                             const uint8_t *src_data,
                             size_t src_size,
@@ -374,6 +380,9 @@ int mpp_encoder_encode_nv12(mpp_encoder_t *enc,
                             FILE *fp,
                             size_t *out_bytes) {
     if (!enc || !fp) {
+        return -1;
+    }
+    if (ensure_frm_buf(enc) < 0) {
         return -1;
     }
     if (copy_nv12_to_mpp_buf(enc, src_data, src_size, src_stride, src_height) < 0) {
